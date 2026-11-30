@@ -1,8 +1,13 @@
 import { Timestamp, type Firestore, type DocumentSnapshot } from "firebase-admin/firestore";
 import type { ObservationLease } from "../koo/observationRun.js";
+import type { KoConnectionState } from "../app/monitoringSession.js";
 
 export type KoReconnectRequest = { id: string; deadlineAt: number };
 export type KoReconnectResult = "synchronized" | "deadline" | "observation_ended";
+export type KoReconnectSupport = {
+  sessionId: string; guildId: string; worldId: string; battleType: string; endsAt: number;
+  connectionState?: KoConnectionState;
+};
 
 export class KoReconnectControl {
   private readonly runtime;
@@ -11,9 +16,7 @@ export class KoReconnectControl {
     this.runtime = firestore.doc("koObserverRuns/runtime");
   }
 
-  async publishSupport(lease: ObservationLease, scope: {
-    sessionId: string; guildId: string; worldId: string; battleType: string; endsAt: number;
-  }): Promise<void> {
+  async publishSupport(lease: ObservationLease, scope: KoReconnectSupport): Promise<void> {
     await this.firestore.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(this.runtime);
       if (!this.owns(snapshot, lease) || snapshot.data()?.activeSessionId !== scope.sessionId) return;

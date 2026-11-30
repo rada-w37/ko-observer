@@ -36,6 +36,7 @@ class Client {
   addEventListener(listener: GvgRealtimeClientListener) { this.listener = listener; return () => { this.listener = undefined; }; }
   async connect() { this.connected++; this.send(0); }
   disconnect() { this.closed++; }
+  drop() { this.listener?.({ type: "disconnected", reason: "test disconnect" }); }
   send(ko: number, phase: number = GVG_CASTLE_STATE.activeDeclared, defense = 100 - ko / 3) {
     const bytes = new Uint8Array(24); const view = new DataView(bytes.buffer);
     view.setUint32(0, 1, true); view.setUint32(4, 111111111, true); view.setUint32(8, 222222222, true);
@@ -45,7 +46,8 @@ class Client {
 }
 
 function fixture(store = new MemoryStore(), duringSleep: (clock: number, client: Client) => void = () => {}, signal?: AbortSignal,
-  durationMs = 500, publishIntervalMs = 100, reconnectControl?: ConstructorParameters<typeof ObservationRuntime>[0]["reconnectControl"]) {
+  durationMs = 500, publishIntervalMs = 100, reconnectControl?: ConstructorParameters<typeof ObservationRuntime>[0]["reconnectControl"],
+  shutdownTimeoutMs = 100) {
   let clock = 0;
   const client = new Client(); const logs: string[] = [];
   const runtime = new ObservationRuntime({
@@ -54,7 +56,7 @@ function fixture(store = new MemoryStore(), duringSleep: (clock: number, client:
     createClient: () => client as unknown as GvgRealtimeClient,
     monotonicNow: () => clock, now: () => new Date(Date.parse("2026-11-02T11:44:59.950Z") + clock),
     sleep: async (ms) => { clock += ms; if (clock === 50) client.send(3); duringSleep(clock, client); }, signal,
-    policy: { ...observationPolicy, publishIntervalMs, renewIntervalMs: 100, progressIntervalMs: 50, shutdownTimeoutMs: 100 },
+    policy: { ...observationPolicy, publishIntervalMs, renewIntervalMs: 100, progressIntervalMs: 50, shutdownTimeoutMs },
     log: (message) => logs.push(message),
     reconnectControl,
   });
@@ -84,6 +86,47 @@ test("logs a correlated manual reconnect and preserves accrued KO", async () => 
   assert.equal(reconnects[2].resultCode, "synchronized");
   assert.equal(client.connected, 2);
   assert.equal(calculateGuildKoTotals(store.saved!.accumulator.castleStates).get("111111111037")?.totalVictimKoCount, 3);
+});
+
+test("retries support registration and publishes current socket changes", async () => {
+  const states: (string | undefined)[] = [];
+  const { runtime, logs } = fixture(new MemoryStore(), (clock, client) => {
+    if (clock === 350) client.drop();
+  }, undefined, 2500, 100, {
+    publishSupport: async (_lease, support) => {
+      states.push(support.connectionState);
+      if (states.length === 1) throw new Error("transient failure");
+    },
+    claim: async () => undefined,
+    finish: async (_lease, _id, result) => result,
+  });
+  await runtime.run();
+  assert.deepEqual(states, ["reconnecting", "connected", "disconnected", "reconnecting", "connected"]);
+  assert.ok(logs.some((line) => line.includes('"resultCode":"publish_support"')));
+});
+
+test("finishes the final save and releases ownership while reconnect control is unresolved", async () => {
+  const store = new MemoryStore();
+  const commit = store.commit.bind(store);
+  let finishClaim!: (value: undefined) => void;
+  const claim = new Promise<undefined>((resolve) => { finishClaim = resolve; });
+  store.commit = async (lease, checkpoint, castleIds, publishTotals) => {
+    if (checkpoint.accumulator.revision > 2) await new Promise((resolve) => setTimeout(resolve, 200));
+    await commit(lease, checkpoint, castleIds, publishTotals);
+  };
+  const { runtime } = fixture(store, (clock, client) => {
+    if (clock === 500) client.send(6);
+  }, undefined, 500, 1000, {
+    publishSupport: async () => {}, claim: () => claim,
+    finish: async (_lease, _id, result) => result,
+  }, 300);
+  try {
+    await runtime.run();
+    assert.equal(store.releases, 1);
+    assert.equal(calculateGuildKoTotals(store.saved!.accumulator.castleStates).get("111111111037")?.totalVictimKoCount, 6);
+  } finally {
+    finishClaim(undefined);
+  }
 });
 
 test("receiving and attribution continue while a save is pending; latest total is finally committed", async () => {

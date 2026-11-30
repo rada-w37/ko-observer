@@ -80,7 +80,7 @@ export class ObservationRunRepository implements ObservationRunStore {
       for (const document of [...oldCastles.docs, ...oldTotals.docs]) transaction.delete(document.ref);
       transaction.set(this.checkpoint, encodeObservationCheckpoint(checkpoint));
       this.writeProjection(transaction, checkpoint);
-      transaction.set(this.meta, { lastStartedAt: Timestamp.fromDate(startedAt) });
+      transaction.set(this.meta, { lastStartedAt: Timestamp.fromDate(startedAt), battleSessionId: identity.sessionId });
       transaction.update(this.runtime, { activeSessionId: identity.sessionId, publishedSessionId: identity.sessionId });
       return { checkpoint, resumed };
     });

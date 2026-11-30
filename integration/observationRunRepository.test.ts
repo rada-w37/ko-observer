@@ -9,8 +9,8 @@ import { createObservationIdentity, ObservationOwnershipError, type ObservationC
 import { buildGvgStreamId } from "../src/mentemori/streamId.js";
 
 const PROJECT = "demo-ko-observer";
-const HOST = "127.0.0.1:8080";
-assert.equal(process.env.FIRESTORE_EMULATOR_HOST, HOST, "Repository integration tests only allow the local Firestore Emulator.");
+const HOST = process.env.FIRESTORE_EMULATOR_HOST;
+assert.ok(HOST && /^127\.0\.0\.1:\d{1,5}$/.test(HOST), "Repository integration tests only allow the local Firestore Emulator.");
 const firestore = new Firestore({ projectId: PROJECT, host: HOST, ssl: false });
 const runtime = firestore.doc("koObserverRuns/runtime");
 const checkpointRef = firestore.doc("koObserverRuns/checkpoint");
@@ -258,7 +258,7 @@ test("failed new-day initialization is atomic and a successful new day resets on
   assert.deepEqual(await publicTotals(), { [DEFENDER]: 0, [ATTACKER]: 0 });
   assert.equal((await castle(2).get()).exists, false);
   assert.equal((await runtime.get()).data()?.activeSessionId, identity().sessionId);
-  assert.deepEqual((await meta.get()).data(), { lastStartedAt: Timestamp.fromDate(STARTED_AT) });
+  assert.deepEqual((await meta.get()).data(), { lastStartedAt: Timestamp.fromDate(STARTED_AT), battleSessionId: identity().sessionId });
 });
 
 test("checkpoint progress and publication flags stay independent, and resume repairs the full projection", async () => {

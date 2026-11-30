@@ -6,6 +6,7 @@ import type { KoReconnectResult } from "../firestore/koReconnectControl.js";
 
 export type MonitoringResult = { outcome: "completed" | "completed_with_gaps"; receivedCount: number; reconnectCount: number };
 type Connection = { client: GvgRealtimeClient; unsubscribe: () => void; subscribedAt?: number; firstCastleAt?: number };
+export type KoConnectionState = "connected" | "reconnecting" | "disconnected";
 type SessionOptions = {
   payload: Uint8Array;
   durationMs: number;
@@ -14,6 +15,7 @@ type SessionOptions = {
   onPayload: (payload: RealtimePayloadBytes, receivedAt: Date) => { castleReceived: boolean; reconnect?: boolean };
   onTick: () => void;
   onProgress: () => string;
+  onConnectionChanged?: (state: KoConnectionState) => void;
   log: (message: string) => void;
   signal?: AbortSignal;
   policy?: ObservationPolicy;
@@ -106,6 +108,7 @@ export class MonitoringSession {
     const client = this.options.createClient();
     const connection: Connection = { client, unsubscribe: () => {} };
     this.connection = connection;
+    this.options.onConnectionChanged?.("reconnecting");
     this.options.onEpoch();
     connection.unsubscribe = client.addEventListener((event) => this.receive(connection, event));
     void client.connect({ payload: this.options.payload }).then(() => {
@@ -124,6 +127,7 @@ export class MonitoringSession {
         if (result.reconnect) { this.dropConnection(connection, "invalid payload; rebaseline required"); return; }
         if (result.castleReceived && connection.firstCastleAt === undefined) {
           connection.firstCastleAt = this.monotonicNow();
+          this.options.onConnectionChanged?.("connected");
           this.options.log(`observation synchronized reconnects=${this.reconnectCount}`);
           if (this.manualReconnect) {
             this.finishReconnect(this.now().getTime() >= this.manualReconnect.deadlineAt ? "deadline" : "synchronized");
@@ -136,6 +140,7 @@ export class MonitoringSession {
   private dropConnection(connection: Connection, reason: string): void {
     if (!this.running || this.connection !== connection) return;
     this.connection = undefined;
+    this.options.onConnectionChanged?.("disconnected");
     connection.unsubscribe();
     connection.client.disconnect(reason);
     this.hadGap = true;
