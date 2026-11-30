@@ -3,6 +3,7 @@ import type { AppConfig } from "./config.js";
 import { performance } from "node:perf_hooks";
 import { loadMonitorGuildTargetFromGuildShares } from "../firestore/guildShareRepository.js";
 import { ObservationRunRepository } from "../firestore/observationRunRepository.js";
+import { KoReconnectControl } from "../firestore/koReconnectControl.js";
 import type { ObservationRunStore } from "../koo/observationRun.js";
 import { createNotificationCoordinator } from "../notifications/application/createNotificationCoordinator.js";
 import { GvgRealtimeClient } from "../mentemori/realtimeClient.js";
@@ -54,6 +55,7 @@ export async function runPhase5KoObserveLoop(
     store: (dependencies.createStore ?? (() => new ObservationRunRepository(firestore, monotonicNow)))(),
     createClient: dependencies.createRealtimeClient, now: dependencies.now, monotonicNow, sleep: dependencies.sleep,
     signal: dependencies.signal, policy, log: (message) => logger.info(message),
+    reconnectControl: !config.worldId && !dependencies.createStore ? new KoReconnectControl(firestore) : undefined,
   });
   await runtime.run();
 }

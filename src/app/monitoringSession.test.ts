@@ -84,6 +84,29 @@ test("initial castle data timeout reconnects even when the socket opened success
   assert.equal(clients.length, 2);
 });
 
+test("manual reconnect completes on the replacement socket's first castle data", async () => {
+  let clock = 0;
+  const clients: FakeClient[] = [];
+  let result: string | undefined;
+  const session = new MonitoringSession({ payload: new Uint8Array(4), durationMs: 400,
+    createClient: () => { const client = new FakeClient(clients.length === 0); clients.push(client); return client.client; },
+    onEpoch: () => {}, onPayload: () => ({ castleReceived: true }), onTick: () => {}, onProgress: () => "", log: () => {},
+    monotonicNow: () => clock, now: () => new Date(clock), random: () => 0,
+    sleep: async (ms) => {
+      clock += ms;
+      if (clock === 100) void session.reconnect(350).then((value) => { result = value; });
+      if (clock === 150) {
+        clients[0].staleEmit({ type: "payloadReceived", payload: new Uint8Array([1]) });
+        assert.equal(result, undefined);
+      }
+      if (clock === 200) clients[1].emit({ type: "payloadReceived", payload: new Uint8Array([2]) });
+    } });
+  assert.equal((await session.run()).reconnectCount, 1);
+  assert.equal(result, "synchronized");
+  assert.equal(clients.length, 2);
+  assert.equal(clock, 400);
+});
+
 test("does not report success if the final connection is still disconnected", async () => {
   let clock = 0;
   const client = new FakeClient();

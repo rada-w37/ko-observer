@@ -7,6 +7,7 @@ import { MonitoringSession, type MonitoringResult } from "./monitoringSession.js
 import { KoObservationProcessor, type ActiveBattleScope } from "./koObservationProcessor.js";
 import { SnapshotPublisher } from "./snapshotPublisher.js";
 import { observationPolicy, withinDeadline, type ObservationPolicy } from "./observationPolicy.js";
+import type { KoReconnectControl } from "../firestore/koReconnectControl.js";
 
 type RuntimeOptions = {
   scope: ActiveBattleScope; payload: Uint8Array; store: ObservationRunStore;
@@ -14,6 +15,7 @@ type RuntimeOptions = {
   signal?: AbortSignal; policy?: ObservationPolicy; now?: () => Date;
   monotonicNow?: () => number; sleep?: (ms: number) => Promise<void>;
   createClient?: () => GvgRealtimeClient; log: (message: string) => void;
+  reconnectControl?: Pick<KoReconnectControl, "publishSupport" | "claim" | "finish">;
 };
 
 export class ObservationRuntime {
@@ -26,6 +28,7 @@ export class ObservationRuntime {
   private lastRenewAt = 0;
   private lastOfferAt = 0;
   private stopping = false;
+  private reconnectTask?: Promise<void>;
   private readonly backgroundStop = new AbortController();
   private readonly policy;
   private readonly monotonicNow;
@@ -43,7 +46,7 @@ export class ObservationRuntime {
     let failure: unknown;
     try {
       this.ensureStartupNotCancelled();
-      const resumed = await this.initialize();
+      const resumed = await this.initialize(deadline);
       this.ensureStartupNotCancelled();
       const session = new MonitoringSession({
         payload: this.options.payload, durationMs: Math.max(0, deadline - this.monotonicNow()),
@@ -74,7 +77,7 @@ export class ObservationRuntime {
     return result!;
   }
 
-  private async initialize(): Promise<boolean> {
+  private async initialize(deadline: number): Promise<boolean> {
     this.lease = await withinDeadline(this.options.store.acquire(), this.policy.operationTimeoutMs, "Acquire observation ownership");
     this.ensureStartupNotCancelled();
     this.lastRenewAt = this.monotonicNow();
@@ -93,6 +96,12 @@ export class ObservationRuntime {
       this.monotonicNow, this.policy.operationTimeoutMs, (message) => this.log(message),
       (result) => this.log(`Observation save completed details=${JSON.stringify(result)}`));
     this.lastOfferAt = this.monotonicNow();
+    if (scope.guildId && this.options.reconnectControl) {
+      void this.options.reconnectControl.publishSupport(this.lease, {
+        sessionId: identity.sessionId, guildId: scope.guildId, worldId: scope.worldId, battleType: scope.battleType,
+        endsAt: this.now().getTime() + Math.max(0, deadline - this.monotonicNow())
+      }).catch(() => this.logReconnect("control_error", null, "publish_support"));
+    }
     this.log(`session=${identity.sessionId} resumed=${resumed} revision=${checkpoint.accumulator.revision}${resumed ? " observation gap: process restarted; missing data will not be restored" : ""}`);
     return resumed;
   }
@@ -104,12 +113,45 @@ export class ObservationRuntime {
       this.renewing = true;
       this.lastRenewAt = this.monotonicNow();
       void withinDeadline(this.options.store.renew(this.lease!), this.policy.operationTimeoutMs, "Renew ownership", this.backgroundStop.signal)
-        .then((lease) => { if (!this.stopping) this.lease = lease; })
+        .then((lease) => {
+          if (this.stopping) return;
+          this.lease = lease;
+          if (this.options.reconnectControl && !this.reconnectTask) {
+            this.reconnectTask = this.handleReconnect(lease).finally(() => { this.reconnectTask = undefined; });
+          }
+        })
         .catch((error: unknown) => { this.renewalError = error; })
         .finally(() => { this.renewing = false; });
     }
     if (this.processor!.needsImmediateSave || this.monotonicNow() - this.lastOfferAt >= this.policy.publishIntervalMs) this.offer();
     this.publisher!.tick();
+  }
+
+  private async handleReconnect(lease: ObservationLease): Promise<void> {
+    let requestId: string | null = null;
+    try {
+      const control = this.options.reconnectControl!;
+      const request = await withinDeadline(control.claim(lease), this.policy.operationTimeoutMs, "Claim KO reconnect");
+      if (!request) return;
+      requestId = request.id;
+      const startedAt = this.monotonicNow();
+      this.logReconnect("claimed", requestId);
+      const canReconnect = !this.stopping && this.monotonicNow() < lease.validUntil && !this.renewalError;
+      if (canReconnect) this.logReconnect("started", requestId);
+      const result = canReconnect ? await this.session!.reconnect(request.deadlineAt) : "observation_ended";
+      const recordedResult = await withinDeadline(control.finish(this.lease ?? lease, requestId, result),
+        this.policy.operationTimeoutMs, "Finish KO reconnect");
+      this.logReconnect("finished", requestId, recordedResult, Math.round(this.monotonicNow() - startedAt));
+    } catch {
+      this.logReconnect("control_error", requestId, "request_io_failed");
+    }
+  }
+
+  private logReconnect(event: string, requestId: string | null, resultCode?: string, elapsedMs?: number): void {
+    const { scope, runId } = this.options;
+    this.log(`ko_reconnect ${JSON.stringify({ event, requestId, runId, guildId: scope.guildId,
+      worldId: scope.worldId, battleType: scope.battleType, classId: scope.classId,
+      worldGroupId: scope.worldGroupId, blockId: scope.blockId, resultCode, elapsedMs })}`);
   }
 
   private offer(): void {
@@ -121,6 +163,10 @@ export class ObservationRuntime {
   private async finalize(): Promise<void> {
     this.stopping = true;
     this.backgroundStop.abort();
+    if (this.reconnectTask) {
+      await withinDeadline(this.reconnectTask, this.policy.shutdownTimeoutMs / 2, "Finish reconnect on shutdown")
+        .catch(() => this.logReconnect("control_error", null, "shutdown_timeout"));
+    }
     try {
       if (this.processor && this.publisher && this.monotonicNow() < this.lease!.validUntil && !this.renewalError) {
         this.offer();

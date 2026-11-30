@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { Firestore, Timestamp } from "firebase-admin/firestore";
 import { ObservationRunRepository } from "../src/firestore/observationRunRepository.js";
+import { KoReconnectControl } from "../src/firestore/koReconnectControl.js";
 import { decodeObservationCheckpoint, encodeObservationCheckpoint } from "../src/firestore/observationCheckpointCodec.js";
 import { KoAccumulator } from "../src/koo/koAccumulator.js";
 import { createObservationIdentity, ObservationOwnershipError, type ObservationCheckpoint } from "../src/koo/observationRun.js";
@@ -53,6 +54,31 @@ async function publicTotals(): Promise<Record<string, number>> {
   const snapshot = await firestore.collection("koObserverViews/guildKoTotals/guildKoTotals").get();
   return Object.fromEntries(snapshot.docs.map((document) => [document.id, document.data().totalVictimKoCount]));
 }
+
+test("claims the matching reconnect request once and preserves saved KO data", async () => {
+  const repository = new ObservationRunRepository(firestore);
+  const control = new KoReconnectControl(firestore);
+  const lease = await repository.acquire();
+  const battle = identity();
+  await repository.resume(lease, battle, {}, STARTED_AT);
+  await repository.commit(lease, checkpoint(7), [1], true);
+  const saved = (await checkpointRef.get()).data();
+  const deadlineAt = Date.now() + 50_000;
+  await control.publishSupport(lease, { sessionId: battle.sessionId, guildId: DEFENDER,
+    worldId: "1037", battleType: "guildBattle", endsAt: deadlineAt });
+  const request = { id: "test-reconnect", generation: lease.fenceToken, status: "pending", deadlineAt };
+  await runtime.update({ reconnectRequest: { ...request, generation: lease.fenceToken - 1 } });
+  assert.equal(await control.claim(lease), undefined);
+  await runtime.update({ reconnectRequest: request });
+  const claims = await Promise.all([control.claim(lease), control.claim(lease)]);
+  assert.deepEqual(claims.filter(Boolean), [{ id: request.id, deadlineAt }]);
+  assert.equal(await control.finish(lease, request.id, "synchronized"), "synchronized");
+  assert.equal((await runtime.get()).get("reconnectRequest.status"), "succeeded");
+  assert.deepEqual((await checkpointRef.get()).data(), saved);
+  assert.equal((await publicTotals())[DEFENDER], 7);
+  await repository.release(lease);
+  assert.equal(await control.finish(lease, request.id, "deadline"), "lease_lost");
+});
 
 test("v1 is preserved in the same battle and replaced only on the next battle", async () => {
   const legacy = encodeObservationCheckpoint(checkpoint(7)) as any;

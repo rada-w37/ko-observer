@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import type { GvgRealtimeClient, GvgRealtimeClientEvent } from "../mentemori/realtimeClient.js";
 import type { RealtimePayloadBytes } from "../mentemori/realtimeParser.js";
 import { observationPolicy, type ObservationPolicy } from "./observationPolicy.js";
+import type { KoReconnectResult } from "../firestore/koReconnectControl.js";
 
 export type MonitoringResult = { outcome: "completed" | "completed_with_gaps"; receivedCount: number; reconnectCount: number };
 type Connection = { client: GvgRealtimeClient; unsubscribe: () => void; subscribedAt?: number; firstCastleAt?: number };
@@ -32,6 +33,7 @@ export class MonitoringSession {
   private hadGap: boolean;
   private fatal?: Error;
   private running = false;
+  private manualReconnect?: { deadlineAt: number; finish: (result: KoReconnectResult) => void };
   private readonly policy;
   private readonly monotonicNow;
   private readonly now;
@@ -47,6 +49,20 @@ export class MonitoringSession {
     return { receivedCount: this.receivedCount, reconnectCount: this.reconnectCount };
   }
 
+  reconnect(deadlineAt: number): Promise<KoReconnectResult> {
+    if (!this.running || this.options.signal?.aborted) return Promise.resolve("observation_ended");
+    if (this.now().getTime() >= deadlineAt) return Promise.resolve("deadline");
+    if (this.connection) this.dropConnection(this.connection, "manual reconnect requested");
+    this.nextConnectAt = this.monotonicNow();
+    return new Promise((finish) => { this.manualReconnect = { deadlineAt, finish }; });
+  }
+
+  private finishReconnect(result: KoReconnectResult): void {
+    const reconnect = this.manualReconnect;
+    this.manualReconnect = undefined;
+    reconnect?.finish(result);
+  }
+
   async run(): Promise<MonitoringResult> {
     const end = this.monotonicNow() + this.options.durationMs;
     let nextProgressAt = this.monotonicNow() + this.policy.progressIntervalMs;
@@ -58,6 +74,7 @@ export class MonitoringSession {
           throw new Error("Observation cancelled.");
         }
         if (this.fatal) throw this.fatal;
+        if (this.manualReconnect && this.now().getTime() >= this.manualReconnect.deadlineAt) this.finishReconnect("deadline");
         const connection = this.connection;
         if (!connection && this.monotonicNow() >= this.nextConnectAt) this.startConnection();
         if (connection?.subscribedAt !== undefined && connection.firstCastleAt === undefined &&
@@ -77,6 +94,7 @@ export class MonitoringSession {
       return { outcome: this.hadGap ? "completed_with_gaps" : "completed", receivedCount: this.receivedCount, reconnectCount: this.reconnectCount };
     } finally {
       this.running = false;
+      this.finishReconnect("observation_ended");
       const connection = this.connection;
       this.connection = undefined;
       connection?.unsubscribe();
@@ -107,6 +125,9 @@ export class MonitoringSession {
         if (result.castleReceived && connection.firstCastleAt === undefined) {
           connection.firstCastleAt = this.monotonicNow();
           this.options.log(`observation synchronized reconnects=${this.reconnectCount}`);
+          if (this.manualReconnect) {
+            this.finishReconnect(this.now().getTime() >= this.manualReconnect.deadlineAt ? "deadline" : "synchronized");
+          }
         }
       } catch (error) { this.fatal = error instanceof Error ? error : new Error(String(error)); }
     }

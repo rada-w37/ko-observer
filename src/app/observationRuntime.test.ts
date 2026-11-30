@@ -44,20 +44,47 @@ class Client {
   }
 }
 
-function fixture(store = new MemoryStore(), duringSleep: (clock: number, client: Client) => void = () => {}, signal?: AbortSignal, durationMs = 500, publishIntervalMs = 100) {
+function fixture(store = new MemoryStore(), duringSleep: (clock: number, client: Client) => void = () => {}, signal?: AbortSignal,
+  durationMs = 500, publishIntervalMs = 100, reconnectControl?: ConstructorParameters<typeof ObservationRuntime>[0]["reconnectControl"]) {
   let clock = 0;
   const client = new Client(); const logs: string[] = [];
   const runtime = new ObservationRuntime({
-    scope: { battleType: "guildBattle", subscriptionType: "guildBattle", worldId: "1037", guildId: null, classId: null, worldGroupId: null, blockId: null },
+    scope: { battleType: "guildBattle", subscriptionType: "guildBattle", worldId: "1037", guildId: reconnectControl ? "111111111037" : null, classId: null, worldGroupId: null, blockId: null },
     payload: createGuildBattleSubscriptionPayload("1037"), store, notifications: new NoopNotificationCoordinator(), runId: "test", durationMs,
     createClient: () => client as unknown as GvgRealtimeClient,
     monotonicNow: () => clock, now: () => new Date(Date.parse("2026-11-02T11:44:59.950Z") + clock),
     sleep: async (ms) => { clock += ms; if (clock === 50) client.send(3); duringSleep(clock, client); }, signal,
     policy: { ...observationPolicy, publishIntervalMs, renewIntervalMs: 100, progressIntervalMs: 50, shutdownTimeoutMs: 100 },
     log: (message) => logs.push(message),
+    reconnectControl,
   });
   return { runtime, store, client, logs };
 }
+
+test("logs a correlated manual reconnect and preserves accrued KO", async () => {
+  let offered = false;
+  const { runtime, store, logs, client } = fixture(new MemoryStore(), () => {}, undefined, 500, 100, {
+    publishSupport: async () => {},
+    claim: async () => {
+      if (offered) return undefined;
+      offered = true;
+      return { id: "manual-id", deadlineAt: Date.parse("2026-11-02T11:45:10Z") };
+    },
+    finish: async (_lease, id, result) => {
+      assert.equal(id, "manual-id");
+      assert.equal(result, "synchronized");
+      return result;
+    },
+  });
+  await runtime.run();
+  const reconnects = logs.filter((line) => line.includes("ko_reconnect "))
+    .map((line) => JSON.parse(line.split("ko_reconnect ")[1]));
+  assert.deepEqual(reconnects.map((entry) => [entry.event, entry.requestId, entry.runId]),
+    [["claimed", "manual-id", "test"], ["started", "manual-id", "test"], ["finished", "manual-id", "test"]]);
+  assert.equal(reconnects[2].resultCode, "synchronized");
+  assert.equal(client.connected, 2);
+  assert.equal(calculateGuildKoTotals(store.saved!.accumulator.castleStates).get("111111111037")?.totalVictimKoCount, 3);
+});
 
 test("receiving and attribution continue while a save is pending; latest total is finally committed", async () => {
   const store = new MemoryStore();
